@@ -1,0 +1,56 @@
+{
+  "entry": {
+    "name": "entry",
+    "port": 11000,
+    "fixed_version": "E",
+    "accepts": {
+      "E": ["E", "old", "mid", "new"]
+    }
+  },
+  "nodes": [
+    {
+      "name": "n1",
+      "port": 11001,
+      "accepts": {
+        "old": ["E", "old", "mid"],
+        "mid": ["E", "old", "mid", "new"],
+        "new": ["E", "mid", "new"]
+      }
+    },
+    {
+      "name": "n2",
+      "port": 11002,
+      "accepts": {
+        "old": ["E", "old", "mid"],
+        "mid": ["E", "old", "mid", "new"],
+        "new": ["E", "mid", "new"]
+      }
+    },
+    {
+      "name": "n3",
+      "port": 11003,
+      "accepts": {
+        "old": ["E", "old", "mid"],
+        "mid": ["E", "old", "mid", "new"],
+        "new": ["E", "mid", "new"]
+      }
+    },
+    {
+      "name": "n4",
+      "port": 11004,
+      "accepts": {
+        "old": ["E", "old", "mid"],
+        "mid": ["E", "old", "mid", "new"],
+        "new": ["E", "mid", "new"]
+      }
+    }
+  ],
+  "edges": [
+    ["entry", "n1"],
+    ["entry", "n2"],
+    ["n1", "n3"],
+    ["n2", "n3"],
+    ["n3", "n4"],
+    ["n1", "n4"]
+  ]
+}

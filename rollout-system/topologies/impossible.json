@@ -1,0 +1,41 @@
+{
+  "entry": {
+    "name": "entry",
+    "port": 12000,
+    "fixed_version": "E",
+    "accepts": {
+      "E": ["E", "old", "new"]
+    }
+  },
+  "nodes": [
+    {
+      "name": "n1",
+      "port": 12001,
+      "accepts": {
+        "old": ["E", "old"],
+        "new": ["E", "new"]
+      }
+    },
+    {
+      "name": "n2",
+      "port": 12002,
+      "accepts": {
+        "old": ["E", "old"],
+        "new": ["E", "new"]
+      }
+    },
+    {
+      "name": "n3",
+      "port": 12003,
+      "accepts": {
+        "old": ["E", "old"],
+        "new": ["E", "new"]
+      }
+    }
+  ],
+  "edges": [
+    ["entry", "n1"],
+    ["n1", "n2"],
+    ["n2", "n3"]
+  ]
+}
