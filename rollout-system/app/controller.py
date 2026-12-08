@@ -1,9 +1,13 @@
 """Controller process: HTTP daemon plus one-shot CLI.
 
 Daemon mode (used by the tests so the controller can be restarted) exposes
-the fixed control entry point on localhost.  One-shot mode opens the same
-SQLite database directly for simple shell use; the worker always runs inside
-a daemon process.
+the fixed control entry point on localhost.  One-shot mode posts the same
+commands over that entry.  The worker always runs inside a daemon process.
+
+Every mutating endpoint accepts an optional ``release_id`` so an operator can
+address a specific release when two are active.  Without one, ``/pause`` /
+``/resume`` / ``/rollback`` act on the newest active release and ``/progress``
+reports all releases with the newest active release in detail.
 """
 from __future__ import annotations
 
@@ -11,8 +15,9 @@ import argparse
 import json
 import os
 import sys
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -41,28 +46,44 @@ class _Api(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _query(self) -> Dict[str, str]:
+        parsed = urllib.parse.urlparse(self.path)
+        return {k: v[-1] for k, v in
+                urllib.parse.parse_qs(parsed.query).items()}
+
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/progress":
-            self._send(200, self.engine.progress())
-        elif self.path == "/health":
-            self._send(200, {"status": "ok"})
-        else:
-            self._send(404, {"error": "not found"})
+        parsed = urllib.parse.urlparse(self.path)
+        try:
+            if parsed.path == "/progress":
+                rid = self._query().get("release_id")
+                self._send(200, self.engine.progress(rid))
+            elif parsed.path.startswith("/progress/"):
+                rid = parsed.path[len("/progress/"):]
+                self._send(200, self.engine.progress(rid))
+            elif parsed.path == "/health":
+                self._send(200, {"status": "ok"})
+            else:
+                self._send(404, {"error": "not found"})
+        except EngineError as exc:
+            self._send(404, {"error": str(exc)})
 
     def do_POST(self) -> None:  # noqa: N802
         try:
             body = self._body()
+            rid = body.get("release_id")
             if self.path == "/release":
                 result = self.engine.submit_release(
                     body["topology"], body["spec"],
-                    int(body["batch_cap"]), int(body["forward_window"]))
+                    int(body["batch_cap"]), int(body["forward_window"]),
+                    release_id=rid, start_paused=bool(body.get("start_paused")))
                 self._send(202, result)
             elif self.path == "/pause":
-                self._send(200, self.engine.pause())
+                self._send(200, self.engine.pause(rid))
             elif self.path == "/resume":
-                self._send(200, self.engine.resume())
+                self._send(200, self.engine.resume(
+                    rid, release_ids=body.get("release_ids")))
             elif self.path == "/rollback":
-                self._send(202, self.engine.rollback())
+                self._send(202, self.engine.rollback(rid))
             else:
                 self._send(404, {"error": "not found"})
         except (EngineError, PlanRejected) as exc:
@@ -103,13 +124,17 @@ def main() -> int:
     rel.add_argument("--spec", required=True, help="release spec JSON file")
     rel.add_argument("--batch-cap", type=int, required=True)
     rel.add_argument("--forward-window", type=int, required=True)
+    rel.add_argument("--release-id", default=None)
+    rel.add_argument("--start-paused", action="store_true")
 
     for name in ("pause", "resume", "rollback"):
         p = sub.add_parser(name)
         p.add_argument("--api", default=f"http://127.0.0.1:{DEFAULT_PORT}")
+        p.add_argument("--release-id", default=None)
 
     prog = sub.add_parser("progress")
     prog.add_argument("--api", default=f"http://127.0.0.1:{DEFAULT_PORT}")
+    prog.add_argument("--release-id", default=None)
     prog.add_argument("--watch", type=float, default=0.0,
                       help="poll until terminal status, at most N seconds")
 
@@ -127,34 +152,38 @@ def _dispatch(args: argparse.Namespace) -> int:
         return serve(args.db, args.port)
 
     base = args.api.replace("http://", "").replace("https://", "")
+    port = int(base.split(":")[1])
 
     if args.cmd == "submit":
         with open(args.spec, "r", encoding="utf-8") as fh:
             spec = json.load(fh)
-        port = int(base.split(":")[1])
         print(json.dumps(http_post("127.0.0.1", port, "/release", {
             "topology": args.topology, "spec": spec,
             "batch_cap": args.batch_cap,
-            "forward_window": args.forward_window}), ensure_ascii=False, indent=2))
+            "forward_window": args.forward_window,
+            "release_id": args.release_id,
+            "start_paused": args.start_paused}), ensure_ascii=False, indent=2))
         return 0
 
     if args.cmd == "progress":
-        port = int(base.split(":")[1])
         terminal = {"completed", "rolled_back", "rejected", "failed"}
         deadline = None
         if args.watch:
             import time as _t
             deadline = _t.time() + args.watch
+        import time as _t
+        query = f"?release_id={args.release_id}" if args.release_id else ""
         while True:
-            data = http_get(port, "/progress")
+            data = http_get(port, "/progress" + query)
             print(json.dumps(data, ensure_ascii=False, indent=2))
             status = (data.get("release") or {}).get("status")
-            if not args.watch or status in terminal or (deadline and __import__("time").time() > deadline):
+            if not args.watch or status in terminal or (
+                    deadline and _t.time() > deadline):
                 return 0 if status in terminal or not args.watch else 2
-            __import__("time").sleep(1.0)
+            _t.sleep(1.0)
 
-    port = int(base.split(":")[1])
-    print(json.dumps(http_post("127.0.0.1", port, f"/{args.cmd}", {}),
+    payload = {"release_id": args.release_id} if args.release_id else {}
+    print(json.dumps(http_post("127.0.0.1", port, f"/{args.cmd}", payload),
                      ensure_ascii=False, indent=2))
     return 0
 

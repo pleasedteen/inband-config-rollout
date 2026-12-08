@@ -1,22 +1,28 @@
-"""Batch planners: forward release and rollback.
+"""Batch planners: forward release and rollback, scoped to a node group.
 
-State is the tuple of per-node chain indices.  A batch moves one or more
-nodes exactly one step along their own chain; every intermediate subset of
-the batch must keep the whole fleet reachable from the entry (checked by
-``model.is_safe_batch``).
+State is the tuple of per-node chain indices **for the release's own node
+group**.  Nodes outside the group are held at their currently discovered
+versions (they belong to another release and may themselves be moving); every
+candidate batch is rechecked against the live ground truth at dispatch time
+and against the other release's pending batch (see
+``model.is_jointly_safe``), so a stale plan can never install an unsafe
+switch.
 
-Forward planning is depth-limited by the maintenance window (only forward
-batches consume it).  Rollback planning uses the same version group but walks
-the reverse chains and has NO depth limit, so a rollback can always be
-started and finished even when the forward budget is exhausted.
+Forward planning is depth-limited by the release's remaining maintenance
+window (only its own forward batches consume it).  Rollback planning reuses
+the same version group but walks the reverse chains and has NO depth limit,
+so a rollback can always be started and finished even when the forward budget
+is exhausted.  Rollback batches never consume the forward window.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import combinations
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .model import Topology, is_connected, is_safe_batch
+from .model import Topology, unreachable_nodes
+
+_CHAIN = Sequence[str]
 
 
 class PlanRejected(Exception):
@@ -63,12 +69,25 @@ def _validate_versions(topo: Topology, chains: Mapping[str, Sequence[str]]) -> N
                 raise PlanRejected(f"node {name} has no configuration for version {v!r}")
 
 
+def _ordered_scope(topo: Topology, scope: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    if scope is None:
+        return topo.node_names
+    wanted = set(scope)
+    unknown = wanted - set(topo.node_names)
+    if unknown:
+        raise PlanRejected(f"node group references unknown nodes: {sorted(unknown)}")
+    if not wanted:
+        raise PlanRejected("node group must not be empty")
+    return tuple(n for n in topo.node_names if n in wanted)
+
+
 def _bfs(
     topo: Topology,
     node_order: Sequence[str],
     chains: Mapping[str, Sequence[str]],
     start_indices: Tuple[int, ...],
     goal_indices: Tuple[int, ...],
+    base: Mapping[str, str],
     *,
     step: int,
     batch_cap: int,
@@ -77,23 +96,26 @@ def _bfs(
 ) -> Plan:
     start = tuple(start_indices)
     goal = tuple(goal_indices)
+
+    def versions_of(state: Tuple[int, ...]) -> Dict[str, str]:
+        out = dict(base)
+        for i, n in enumerate(node_order):
+            out[n] = chains[n][state[i]]
+        return out
+
     if start == goal:
-        return Plan(direction=direction, batches=[], chains={k: list(v) for k, v in chains.items()})
+        return Plan(direction=direction, batches=[],
+                    chains={k: list(v) for k, v in chains.items()})
 
-    start_versions = {n: chains[n][start[i]] for i, n in enumerate(node_order)}
-    if not is_connected(topo, start_versions):
-        from .model import unreachable_nodes
-
-        raise PlanRejected(
-            "starting state is not reachable from the entry",
-            unreachable_nodes(topo, start_versions),
-        )
+    if not _connected(topo, versions_of(start)):
+        raise PlanRejected("starting state is not reachable from the entry",
+                           unreachable_nodes(topo, versions_of(start)))
 
     # state -> (previous state, batch dict that led here)
     parents: Dict[Tuple[int, ...], Tuple[Tuple[int, ...], Dict[str, str]]] = {}
     frontier = [start]
     depth = 0
-    found: Optional[Tuple[int, ...]] = goal if goal == start else None
+    found: Optional[Tuple[int, ...]] = None
 
     while frontier and found is None:
         if max_depth is not None and depth >= max_depth:
@@ -101,7 +123,6 @@ def _bfs(
         depth += 1
         next_frontier: List[Tuple[int, ...]] = []
         for state in frontier:
-            # nodes that still have a legal one-step move in this direction
             movable = []
             for i, idx in enumerate(state):
                 new_idx = idx + step
@@ -118,10 +139,7 @@ def _bfs(
                     new_state_t = tuple(new_state)
                     if new_state_t in parents or new_state_t == start:
                         continue
-                    current_versions = {
-                        n: chains[n][state[j]] for j, n in enumerate(node_order)
-                    }
-                    if not is_safe_batch(topo, current_versions, changes):
+                    if not _batch_ok(topo, versions_of(state), changes):
                         continue
                     parents[new_state_t] = (state, changes)
                     if new_state_t == goal:
@@ -139,7 +157,6 @@ def _bfs(
             f"per-batch cap of {batch_cap}"
         )
 
-    # reconstruct
     batches: List[Dict[str, str]] = []
     cur = found
     while cur != start:
@@ -151,37 +168,55 @@ def _bfs(
                 chains={k: list(v) for k, v in chains.items()})
 
 
+def _connected(topo: Topology, versions: Mapping[str, str]) -> bool:
+    from .model import is_connected
+
+    return is_connected(topo, versions)
+
+
+def _batch_ok(topo: Topology, current: Mapping[str, str],
+              changes: Mapping[str, str]) -> bool:
+    from .model import is_safe_batch
+
+    return is_safe_batch(topo, current, changes)
+
+
 def plan_forward(
     topo: Topology,
     spec: Mapping[str, Mapping[str, str]],
     current: Mapping[str, str],
     batch_cap: int,
     forward_window: int,
+    scope: Optional[Sequence[str]] = None,
 ) -> Plan:
-    """Find a safe forward batch sequence, or reject before any switch."""
-    if set(spec) != set(topo.node_names):
-        raise PlanRejected("release spec must cover every node exactly once")
+    """Find a safe forward batch sequence for ``scope``, or reject early.
+
+    ``spec`` must cover exactly the release's node group; every other node is
+    held at its currently discovered version while planning.
+    """
+    node_order = _ordered_scope(topo, scope)
+    if set(spec) != set(node_order):
+        raise PlanRejected("release spec must cover exactly its node group")
     if batch_cap < 1 or forward_window < 1:
         raise PlanRejected("batch cap and forward window must be >= 1")
 
     chains = _chains_forward(spec)
     _validate_versions(topo, chains)
-    node_order = topo.node_names
 
     start_indices, goal_indices = [], []
     for n in node_order:
         chain = chains[n]
-        if current[n] not in chain:
+        if current.get(n) not in chain:
             raise PlanRejected(
-                f"node {n} currently runs {current[n]!r}, which is not on its "
-                f"release chain {chain}"
-            )
+                f"node {n} currently runs {current.get(n)!r}, which is not on its "
+                f"release chain {chain}")
         start_indices.append(chain.index(current[n]))
         goal_indices.append(len(chain) - 1)
 
+    base = {n: current[n] for n in topo.node_names if n not in node_order}
     return _bfs(
         topo, node_order, chains, tuple(start_indices), tuple(goal_indices),
-        step=+1, batch_cap=batch_cap, max_depth=forward_window,
+        base, step=+1, batch_cap=batch_cap, max_depth=forward_window,
         direction="forward",
     )
 
@@ -192,14 +227,16 @@ def plan_rollback(
     pre_versions: Mapping[str, str],
     current: Mapping[str, str],
     batch_cap: int,
+    scope: Optional[Sequence[str]] = None,
 ) -> Plan:
-    """Plan a safe rollback to each node's pre-release version.
+    """Plan a safe rollback of ``scope`` to each node's pre-release version.
 
     Reuses the same version group as the forward release by reversing the
     stored forward chains, so a node may roll back through its relay version
     when a direct jump would break reachability.  No window limit applies.
     """
-    node_order = topo.node_names
+    node_order = _ordered_scope(topo, scope if scope is not None
+                                else list(forward_chains))
     chains: Dict[str, List[str]] = {}
     start_indices, goal_indices = [], []
     for n in node_order:
@@ -208,14 +245,12 @@ def plan_rollback(
         reversed_chain = list(dict.fromkeys(reversed(list(forward_chains[n]))))
         cur_v, pre_v = current[n], pre_versions[n]
         if cur_v not in reversed_chain:
-            # node sits on a version outside the release group: allow a direct
-            # hop to its pre-release version, validated below
             reversed_chain = [cur_v] + [v for v in reversed_chain]
         if pre_v not in reversed_chain:
             raise PlanRejected(f"pre-release version of {n} not on its chain")
         start = reversed_chain.index(cur_v)
         goal = reversed_chain.index(pre_v)
-        if goal < start:  # pre must not be "ahead" of current on the reverse chain
+        if goal < start:
             raise PlanRejected(f"rollback chain inconsistent for node {n}")
         chain = reversed_chain[start: goal + 1]
         _validate_versions(topo, {n: chain})
@@ -223,7 +258,8 @@ def plan_rollback(
         start_indices.append(0)
         goal_indices.append(len(chain) - 1)
 
+    base = {n: current[n] for n in topo.node_names if n not in node_order}
     return _bfs(
         topo, node_order, chains, tuple(start_indices), tuple(goal_indices),
-        step=+1, batch_cap=batch_cap, max_depth=None, direction="rollback",
+        base, step=+1, batch_cap=batch_cap, max_depth=None, direction="rollback",
     )

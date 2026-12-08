@@ -159,17 +159,19 @@ def is_connected(topo: Topology, active: MappingLike) -> bool:
     return not unreachable_nodes(topo, active)
 
 
-def is_safe_batch(
+def batch_violation(
     topo: Topology,
     current: MappingLike,
     changes: MappingLike,
-) -> bool:
-    """Check the every-switch-order safety rule.
+) -> Optional[Dict[str, List[str]]]:
+    """Return the first unsafe subset of ``changes``, or ``None``.
 
     A batch is safe when, no matter which subset of the batch members has
     already switched, the entry keeps bidirectional reachability to every
     node.  Enumerating every intermediate subset makes the guarantee explicit
-    (batches are small because of the per-batch cap).
+    (batches are small because of the per-batch cap).  Passing the union of
+    two concurrently-pending batches therefore performs exactly the
+    "both sides' pending changes in any completion order" check.
     """
     members = list(changes)
     for r in range(0, len(members) + 1):
@@ -177,9 +179,49 @@ def is_safe_batch(
             state = dict(current)
             for m in done:
                 state[m] = changes[m]
-            if unreachable_nodes(topo, state):
-                return False
-    return True
+            unreachable = unreachable_nodes(topo, state)
+            if unreachable:
+                return {"applied": sorted(done), "unreachable": unreachable}
+    return None
+
+
+def is_safe_batch(
+    topo: Topology,
+    current: MappingLike,
+    changes: MappingLike,
+) -> bool:
+    """Check the every-switch-order safety rule (see ``batch_violation``)."""
+    return batch_violation(topo, current, changes) is None
+
+
+def is_jointly_safe(
+    topo: Topology,
+    current: MappingLike,
+    changes_a: MappingLike,
+    changes_b: MappingLike,
+) -> bool:
+    """Can two releases' pending batches be in flight at the same time?
+
+    Their node groups are disjoint, but their switches interact through the
+    links *between* the groups.  The joint batch is safe only when every
+    subset of the union can be applied (in any order) while keeping the whole
+    fleet bidirectionally reachable from the fixed entry.
+    """
+    merged = dict(changes_a)
+    merged.update(changes_b)
+    return batch_violation(topo, current, merged) is None
+
+
+def joint_violation(
+    topo: Topology,
+    current: MappingLike,
+    changes_a: MappingLike,
+    changes_b: MappingLike,
+) -> Optional[Dict[str, List[str]]]:
+    """Diagnostic form of :func:`is_jointly_safe` used for wait reasons."""
+    merged = dict(changes_a)
+    merged.update(changes_b)
+    return batch_violation(topo, current, merged)
 
 
 def _combinations(items: Sequence[str], r: int) -> Iterable[Tuple[str, ...]]:

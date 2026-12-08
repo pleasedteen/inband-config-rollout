@@ -1,0 +1,4 @@
+{
+  "n2": {"pre": "old", "target": "new", "relay": "mid"},
+  "n3": {"pre": "old", "target": "new", "relay": "mid"}
+}
