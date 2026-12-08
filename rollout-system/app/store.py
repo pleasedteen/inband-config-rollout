@@ -14,7 +14,7 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def _connect(path: str) -> sqlite3.Connection:
@@ -69,6 +69,17 @@ class ControllerStore:
                     kind TEXT NOT NULL,
                     detail TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS batch_log (
+                    batch_id TEXT PRIMARY KEY,
+                    epoch INTEGER NOT NULL,
+                    seq INTEGER NOT NULL,
+                    direction TEXT NOT NULL,
+                    members_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    counted INTEGER NOT NULL DEFAULT 0,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
                 """
             )
             cols = {r["name"] for r in
@@ -76,6 +87,12 @@ class ControllerStore:
             if "epoch" not in cols:
                 self.conn.execute(
                     "ALTER TABLE release ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1")
+            if "write_gen" not in cols:
+                # Monotonic write fence: every forward submission and every
+                # rollback start bumps it; switch commands carry it and nodes
+                # refuse writes from an older generation.
+                self.conn.execute(
+                    "ALTER TABLE release ADD COLUMN write_gen INTEGER NOT NULL DEFAULT 1")
 
     # ---- release row -----------------------------------------------------
     def save_release(self, **fields: Any) -> None:
@@ -96,7 +113,7 @@ class ControllerStore:
             else:
                 allowed = {"status", "topology_path", "spec_json", "chains_json",
                            "pre_json", "batch_cap", "forward_window",
-                           "batches_used", "epoch"}
+                           "batches_used", "epoch", "write_gen"}
                 sets = ", ".join(f"{k}=:{k}" for k in fields if k in allowed)
                 if sets:
                     self.conn.execute(
@@ -173,6 +190,80 @@ class ControllerStore:
             return self.conn.execute(
                 "SELECT 1 FROM commands WHERE cmd_id=?", (cmd_id,)
             ).fetchone() is not None
+
+    # ---- durable batch attribution --------------------------------------
+    def replace_batches(self, direction: str, epoch: int,
+                        batches: List[Dict[str, str]]) -> None:
+        """Persist the *original* planned batches with stable identities.
+
+        A batch keeps its ``batch_id`` for the whole release lifecycle; timeouts,
+        lost receipts, duplicate deliveries and controller/node restarts resume
+        the same row instead of inventing a new batch.  Quota is incremented
+        only when a row transitions counted 0 -> 1 (see
+        :meth:`complete_forward_batch`).
+        """
+        now = time.time()
+        with self._lock, self.conn:
+            for seq, batch in enumerate(batches, start=1):
+                batch_id = f"{direction}-e{epoch}-b{seq:02d}"
+                self.conn.execute(
+                    "INSERT INTO batch_log(batch_id, epoch, seq, direction, "
+                    "members_json, status, counted, created_at, updated_at) "
+                    "VALUES (?,?,?,?,?, 'pending', 0, ?, ?) "
+                    "ON CONFLICT(batch_id) DO UPDATE SET "
+                    "members_json=excluded.members_json, updated_at=excluded.updated_at",
+                    (batch_id, epoch, seq, direction,
+                     json.dumps(dict(sorted(batch.items())), ensure_ascii=False),
+                     now, now),
+                )
+
+    def get_batches(self, direction: Optional[str] = None,
+                    epoch: Optional[int] = None) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM batch_log WHERE 1=1"
+        args: List[Any] = []
+        if direction is not None:
+            sql += " AND direction=?"
+            args.append(direction)
+        if epoch is not None:
+            sql += " AND epoch=?"
+            args.append(epoch)
+        sql += " ORDER BY epoch, seq"
+        with self._lock:
+            rows = self.conn.execute(sql, args).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["members"] = json.loads(d.pop("members_json"))
+            out.append(d)
+        return out
+
+    def mark_batch_in_progress(self, batch_id: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE batch_log SET status='in_progress', updated_at=? "
+                "WHERE batch_id=? AND status='pending'",
+                (time.time(), batch_id),
+            )
+
+    def complete_forward_batch(self, batch_id: str) -> bool:
+        """Mark one original forward batch done and charge quota exactly once.
+
+        Returns True only for the transition that actually increments
+        ``release.batches_used``; every later/repeated completion is a no-op.
+        """
+        now = time.time()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE batch_log SET status='done', counted=1, updated_at=? "
+                "WHERE batch_id=? AND counted=0",
+                (now, batch_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            self.conn.execute(
+                "UPDATE release SET batches_used=batches_used+1, "
+                "updated_at=? WHERE id=1", (now,))
+            return True
 
     # ---- events ----------------------------------------------------------
     def event(self, kind: str, detail: Any) -> None:
@@ -253,6 +344,62 @@ class NodeStore:
             )
             self.conn.execute("DELETE FROM kv WHERE k='desired_version'")
             self.active_version = version
+
+    def fence(self) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT v FROM kv WHERE k='fence_gen'").fetchone()
+        return int(row["v"]) if row else 0
+
+    def set_fence(self, gen: int) -> int:
+        """Advance the local write fence to at least ``gen``; return it."""
+        with self._lock, self.conn:
+            new_gen = max(self.fence(), int(gen))
+            self.conn.execute(
+                "INSERT INTO kv(k,v) VALUES ('fence_gen',?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (str(new_gen),),
+            )
+            return new_gen
+
+    def apply_switch(self, cmd_id: str, version: str,
+                     gen: int) -> Tuple[str, str]:
+        """Idempotent, generation-fenced switch commit.
+
+        Returns ``(outcome, version)`` where outcome is one of:
+        ``applied`` (this call performed the switch), ``already`` (the
+        deterministic command id was already ledgered - retries and duplicate
+        deliveries never switch twice), or ``stale`` (the command carries an
+        older write generation than the node's fence, e.g. a late old-batch
+        instruction arriving after rollback was fenced - no write happens).
+        """
+        with self._lock, self.conn:
+            row = self.conn.execute(
+                "SELECT version FROM applied WHERE cmd_id=?", (cmd_id,)
+            ).fetchone()
+            if row is not None:
+                return "already", row["version"]
+            current_fence = self.fence()
+            if int(gen) < current_fence:
+                return "stale", self.active_version
+            now = time.time()
+            self.conn.execute(
+                "INSERT INTO kv(k,v) VALUES ('active_version',?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (version,),
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO applied(cmd_id,version,ts) VALUES (?,?,?)",
+                (cmd_id, version, now),
+            )
+            self.conn.execute(
+                "INSERT INTO kv(k,v) VALUES ('fence_gen',?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                (str(max(current_fence, int(gen))),),
+            )
+            self.conn.execute("DELETE FROM kv WHERE k='desired_version'")
+            self.active_version = version
+            return "applied", version
 
     def applied(self, cmd_id: str) -> Optional[str]:
         with self._lock:

@@ -39,23 +39,31 @@ def main() -> int:
         with lock:
             return store.active_version
 
-    def local_switch(cmd_id: str, version: str) -> dict:
-        already = store.applied(cmd_id)
-        if already is not None:
-            return {"status": "already", "node": args.name,
-                    "version": already, "cmd_id": cmd_id}
+    def local_switch(cmd_id: str, version: str, gen: int) -> dict:
         if version not in topo.node(args.name).accepts:
             raise ValueError(f"node {args.name} has no config for {version!r}")
         with lock:
-            store.begin_switch(version)
-            store.commit_switch(cmd_id, version)
-        print(f"[{args.name}] switched -> {version} ({cmd_id})", flush=True)
-        return {"status": "switched", "node": args.name,
-                "version": version, "cmd_id": cmd_id}
+            outcome, recorded = store.apply_switch(cmd_id, version, gen)
+        if outcome == "applied":
+            print(f"[{args.name}] switched -> {version} ({cmd_id}, gen={gen})",
+                  flush=True)
+        elif outcome == "already":
+            print(f"[{args.name}] duplicate {cmd_id} already applied at "
+                  f"{recorded}; no new switch", flush=True)
+        else:
+            print(f"[{args.name}] STALE command {cmd_id} -> {version} "
+                  f"(gen={gen} < fence={store.fence()}); rejected, active="
+                  f"{store.active_version}", flush=True)
+        return {"status": "switched" if outcome == "applied" else outcome,
+                "node": args.name,
+                "version": recorded if outcome == "already"
+                else store.active_version,
+                "cmd_id": cmd_id, "gen": gen, "fence": store.fence()}
 
     fwd = Forwarder(topo, args.name, own_version, local_switch,
                     fault_provider=lambda: fault,
-                    applied_provider=store.applied)
+                    applied_provider=store.applied,
+                    fence_setter=store.set_fence)
     server = make_server(port, fwd, on_drop=lambda r: print(
         f"[{args.name}] fault drop: {r}", flush=True))
     thread = serve_forever_in_thread(server)

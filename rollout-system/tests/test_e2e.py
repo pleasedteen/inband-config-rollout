@@ -198,16 +198,27 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(active_versions(self.data_dir),
                          {n: "old" for n in SPEC})
 
+        # Widen the first batch's in-flight window deterministically: n2 is a
+        # member of batch 1 and its switch handler sleeps 2s, so the pause
+        # request always lands while batch 1 is still being settled (the
+        # old fixed sleep(0.8) could lose the race to a fast machine that
+        # finished all four batches before the pause arrived).
+        run_fixture(self.data_dir, "fault", "n2", "--delay", "2")
         submit(cap=2, window=5)
-        time.sleep(0.8)  # allow the first batch to start
+        time.sleep(0.4)  # let batch 1 dispatch enter the delayed handler
         api("/pause")
-        time.sleep(1.5)  # let in-flight messages settle
+        time.sleep(2.6)  # let the in-flight batch-1 messages settle
         paused = api("/progress")
         self.assertEqual(paused["release"]["status"], "paused")
+        used_at_pause = paused["release"]["batches_used"]
         versions_a = active_versions(self.data_dir)
         time.sleep(1.0)
         versions_b = active_versions(self.data_dir)
         self.assertEqual(versions_a, versions_b, "versions must freeze on pause")
+        self.assertEqual(api("/progress")["release"]["batches_used"],
+                         used_at_pause, "quota must not advance while paused")
+        # remove the latency fault so resume converges at full speed
+        run_fixture(self.data_dir, "fault", "n2", "--delay", "0")
         api("/resume")
         wait_status(self.data_dir, "completed")
         self.assertEqual(active_versions(self.data_dir),

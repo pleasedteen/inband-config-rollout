@@ -14,6 +14,7 @@ fault or restart.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -23,7 +24,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .model import Topology, link_up
 
-HTTP_TIMEOUT = 2.5
+# Tunable via environment so the offline acceptance command can keep its total
+# runtime well under 80s on slow machines; defaults preserve production timing.
+HTTP_TIMEOUT = float(os.environ.get("ROLLOUT_HTTP_TIMEOUT", "2.5"))
 
 
 class RouteError(RuntimeError):
@@ -101,14 +104,16 @@ class Forwarder:
 
     def __init__(self, topo: Topology, name: str,
                  own_version_provider: Callable[[], str],
-                 local_switch: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+                 local_switch: Optional[Callable[[str, str, int], Dict[str, Any]]] = None,
                  fault_provider: Optional[Callable[[], Dict[str, Any]]] = None,
-                 applied_provider: Optional[Callable[[str], Optional[str]]] = None):
+                 applied_provider: Optional[Callable[[str], Optional[str]]] = None,
+                 fence_setter: Optional[Callable[[int], int]] = None):
         self.topo = topo
         self.name = name
         self.own_version = own_version_provider
         self.local_switch = local_switch
         self.applied_status = applied_provider
+        self.set_fence = fence_setter
         self.get_fault = fault_provider or (lambda: {"delay": 0.0,
                                                       "drop_next": 0,
                                                       "ackloss_next": 0})
@@ -125,23 +130,34 @@ class Forwarder:
         cmd_id = payload["cmd_id"]
         target = payload["node"]
         path: List[str] = payload["path"]
-        fault = self.get_fault()
 
         if target == self.name:
-            # Faults are consumed only when a switch command is actually
-            # applied at this node.  Forwarding hops and all read-only
-            # traffic (version/discovery/applied-ledger probes) are immune,
-            # so reconciliation always works while command delivery is sick.
+            op = payload.get("op", "switch")
+            if op == "fence":
+                # Generation barrier broadcast by the controller when a phase
+                # (notably rollback) supersedes earlier in-flight writers.
+                # Read-only/fence traffic is immune to switch fault injection.
+                gen = int(payload.get("gen", 0))
+                fence = self.set_fence(gen) if self.set_fence else gen
+                return {"status": "fenced", "node": self.name,
+                        "fence": fence, "version": self.own_version(),
+                        "cmd_id": cmd_id}
+            if op != "switch":
+                return {"status": "ok", "node": self.name,
+                        "version": self.own_version(), "cmd_id": cmd_id}
+
+            # Faults are consumed only by switch commands that actually reach
+            # the target node (the documented fault contract): delay before the
+            # write, drop before it, ack-loss after a committed write.
+            fault = self.get_fault()
             if fault.get("delay"):
                 time.sleep(float(fault["delay"]))
             if fault.get("drop_next", 0) > 0:
                 fault["drop_next"] -= 1
                 raise ConnectionDropped("injected receipt loss")
-            if payload["op"] != "switch":
-                return {"status": "ok", "node": self.name,
-                        "version": self.own_version(), "cmd_id": cmd_id}
             assert self.local_switch is not None
-            result = self.local_switch(cmd_id, str(payload["version"]))
+            result = self.local_switch(cmd_id, str(payload["version"]),
+                                       int(payload.get("gen", 0)))
             if fault.get("ackloss_next", 0) > 0:
                 fault["ackloss_next"] -= 1
                 raise ConnectionDropped("injected acknowledgement loss")

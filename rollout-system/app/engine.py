@@ -12,6 +12,7 @@ controller restarts converge without double-switching.
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,8 +24,12 @@ from .store import ControllerStore
 from .transport import RouteError, compute_path, http_get_along_path, http_post
 
 RECONCILE_RETRIES = 60
-DISPATCH_RETRIES = 8
-BACKOFF = 0.5
+# Timing knobs (defaults preserve the original, gentle timing); the offline
+# acceptance command runs its controller with tighter values so the whole
+# assertion suite stays comfortably inside the 80s budget.
+DISPATCH_RETRIES = int(os.environ.get("ROLLOUT_DISPATCH_RETRIES", "8"))
+BACKOFF = float(os.environ.get("ROLLOUT_BACKOFF", "0.5"))
+FENCE_RETRIES = 6
 
 # controller statuses
 IDLE = "idle"
@@ -113,6 +118,11 @@ class Controller:
             # from an earlier, finished release must not be trusted
             current = self._bootstrap_versions(topo)
             prior_epoch = rel["epoch"] if rel else 0
+            epoch = prior_epoch + 1
+            # write_gen is monotonic across submissions and rollback phases on
+            # this controller DB; nodes fence older generations.
+            prior_gen = int(rel["write_gen"]) if rel and rel.get("write_gen") else 0
+            write_gen = prior_gen + 1
             try:
                 plan = plan_forward(topo, spec, current,
                                     batch_cap=batch_cap,
@@ -127,7 +137,7 @@ class Controller:
                     spec_json=_j(spec), chains_json=_j({}),
                     pre_json=_j(current), batch_cap=batch_cap,
                     forward_window=forward_window, batches_used=0,
-                    epoch=prior_epoch + 1)
+                    epoch=epoch, write_gen=write_gen)
                 raise
             chains = plan.chains
             self.store.save_release(
@@ -135,17 +145,23 @@ class Controller:
                 spec_json=_j(spec), chains_json=_j(chains),
                 pre_json=_j(current), batch_cap=batch_cap,
                 forward_window=forward_window, batches_used=0,
-                epoch=prior_epoch + 1)
+                epoch=epoch, write_gen=write_gen)
+            # Durable attribution of the ORIGINAL plan batches: every retry,
+            # late receipt, timeout and restart resumes these same rows and
+            # each row charges the forward quota at most once.
+            self.store.replace_batches("fw", epoch, plan.batches)
             self.store.event("release_accepted",
                              {"batches": plan.batches, "chains": chains,
-                              "window": forward_window, "cap": batch_cap})
+                              "window": forward_window, "cap": batch_cap,
+                              "epoch": epoch, "write_gen": write_gen})
             if not plan.batches:
                 self.store.set_status(COMPLETED)
                 self.store.event("release_completed", {"note": "already at goal"})
             else:
                 self._start_worker()
             return {"status": RUNNING if plan.batches else COMPLETED,
-                    "planned_batches": plan.batches}
+                    "planned_batches": plan.batches,
+                    "epoch": epoch, "write_gen": write_gen}
 
     def pause(self) -> Dict[str, Any]:
         rel = self._require_release()
@@ -179,11 +195,18 @@ class Controller:
                                  rel["pre"], actual, rel["batch_cap"])
         except PlanRejected as exc:
             raise EngineError(f"rollback impossible: {exc.reason}") from exc
-        self.store.set_status(ROLLING_BACK)
-        self.store.event("rollback_started", {"batches": plan.batches})
+        # Open a new write generation: every rollback command and the fence
+        # barrier broadcast carry it, so late old-batch switch messages (even
+        # ones still sleeping in a node handler) can never rewrite the
+        # rollback terminal state.
+        write_gen = int(rel.get("write_gen") or 1) + 1
+        self.store.save_release(status=ROLLING_BACK, write_gen=write_gen)
+        self.store.event("rollback_started",
+                         {"batches": plan.batches, "write_gen": write_gen})
         self._wake.set()
         self._start_worker()
-        return {"status": ROLLING_BACK, "planned_batches": plan.batches}
+        return {"status": ROLLING_BACK, "planned_batches": plan.batches,
+                "write_gen": write_gen}
 
     def progress(self) -> Dict[str, Any]:
         rel = self.store.get_release()
@@ -231,6 +254,19 @@ class Controller:
             self.store.set_status(COMPLETED)
             self.store.event("release_completed", {"versions": actual})
             return
+        rows = self.store.get_batches(direction="fw", epoch=rel["epoch"])
+        if rows:
+            # Resume the ORIGINAL planned batches with stable attribution;
+            # ground-truth discovery inside each dispatch absorbs partial
+            # effects, lost receipts and restarts.
+            self._execute_durable_forward(topo, rel, rows)
+            return
+        self._run_forward_cycle_replan(rel, topo, actual)
+
+    def _run_forward_cycle_replan(self, rel: Dict[str, Any],
+                                  topo: Topology,
+                                  actual: Dict[str, str]) -> None:
+        """Fallback for releases without a durable batch ledger."""
         try:
             plan = plan_forward(topo, rel["spec"], actual,
                                 rel["batch_cap"],
@@ -240,6 +276,40 @@ class Controller:
             self.store.event("forward_replan_failed", {"reason": exc.reason})
             return
         self._execute_batches(topo, plan, rel, is_rollback=False)
+
+    def _execute_durable_forward(self, topo: Topology,
+                                 rel: Dict[str, Any],
+                                 rows: List[Dict[str, Any]]) -> None:
+        """Walk the persisted original batch sequence, one row at a time."""
+        for row in rows:
+            status = self.store.get_release()["status"]
+            if status == PAUSED:
+                self.store.event("paused_at_batch_boundary",
+                                 {"batch_id": row["batch_id"]})
+                return
+            if status != RUNNING:
+                # A rollback was requested while the old release was pending.
+                # The in-flight batch is settled first (below), then the worker
+                # switches phase; unstarted original batches are superseded and
+                # never charged.
+                return
+            if row["counted"]:
+                continue
+            batch = row["members"]
+            self.store.mark_batch_in_progress(row["batch_id"])
+            result = self._dispatch_batch(
+                topo, batch, "fw", gen=rel.get("write_gen", 1))
+            if result is None:
+                self.store.event("batch_aborted_will_reconcile",
+                                 {"batch_id": row["batch_id"], "batch": batch})
+                return
+            # Atomic once-only quota charge tied to this original batch id.
+            counted = self.store.complete_forward_batch(row["batch_id"])
+            if counted:
+                used = self.store.get_release()["batches_used"]
+                self.store.event("batch_completed",
+                                 {"batch_id": row["batch_id"], "batch": batch,
+                                  "batches_used": used})
 
     def _run_rollback_cycle(self, rel: Dict[str, Any]) -> None:
         topo = load_topology(rel["topology_path"])
@@ -251,6 +321,11 @@ class Controller:
             self.store.set_status(ROLLED_BACK)
             self.store.event("rollback_completed", {"versions": actual})
             return
+        # Barrier first: every node learns the new write generation, including
+        # nodes that already sit at their pre-release version and therefore
+        # receive no reverse switch.  Late old-generation commands are then
+        # rejected at the node instead of rewriting the rollback result.
+        self._broadcast_fence(topo, rel, actual)
         try:
             plan = plan_rollback(topo, rel["chains"] or self._fallback_chains(rel),
                                  pre, actual, rel["batch_cap"])
@@ -258,6 +333,33 @@ class Controller:
             self.store.event("rollback_replan_failed", {"reason": exc.reason})
             return
         self._execute_batches(topo, plan, rel, is_rollback=True)
+
+    def _broadcast_fence(self, topo: Topology, rel: Dict[str, Any],
+                         actual: Dict[str, str]) -> None:
+        gen = int(rel.get("write_gen") or 1)
+        epoch = rel["epoch"]
+        for node in topo.node_names:
+            cmd_id = f"fence-e{epoch}-g{gen}-{node}"
+            payload = {"cmd_id": cmd_id, "node": node, "op": "fence",
+                       "gen": gen, "path": [topo.entry.name, node]}
+            fenced = False
+            for attempt in range(1, FENCE_RETRIES + 1):
+                current = self.reconcile(topo) or actual
+                try:
+                    payload["path"] = compute_path(topo, node, current)
+                    resp = http_post("127.0.0.1", topo.entry.port,
+                                     "/command", payload)
+                    if resp.get("status") == "fenced":
+                        fenced = True
+                        break
+                except RouteError as exc:
+                    self.store.event("fence_broadcast_retry",
+                                     {"node": node, "gen": gen,
+                                      "attempt": attempt, "error": str(exc)})
+                    time.sleep(BACKOFF)
+            if not fenced:
+                self.store.event("fence_broadcast_failed",
+                                 {"node": node, "gen": gen})
 
     def _execute_batches(self, topo: Topology, plan: Plan,
                          rel: Dict[str, Any], *, is_rollback: bool) -> None:
@@ -271,7 +373,8 @@ class Controller:
                 return
             if not is_rollback and status != RUNNING:
                 return
-            result = self._dispatch_batch(topo, batch, direction)
+            result = self._dispatch_batch(
+                topo, batch, direction, gen=rel.get("write_gen", 1))
             if result is None:
                 self.store.event("batch_aborted_will_reconcile", {"batch": batch})
                 return
@@ -284,12 +387,15 @@ class Controller:
                 self.store.event("rollback_batch_completed", {"batch": batch})
 
     def _dispatch_batch(self, topo: Topology, batch: Mapping[str, str],
-                        direction: str) -> Optional[Dict[str, str]]:
+                        direction: str,
+                        gen: Optional[int] = None) -> Optional[Dict[str, str]]:
         """Send one safe batch; return confirmed versions or None on failure."""
         confirmed: Dict[str, str] = {}
         failures: Dict[str, str] = {}
         rel = self.store.get_release()
         epoch = rel["epoch"]
+        if gen is None:
+            gen = int(rel.get("write_gen") or 1)
 
         def send_one(node: str, version: str) -> None:
             # deterministic per (release epoch, direction, node, target version):
@@ -333,7 +439,7 @@ class Controller:
                     time.sleep(BACKOFF)
                     continue
                 payload = {"cmd_id": cmd_id, "node": node, "op": "switch",
-                           "version": version, "path": path}
+                           "version": version, "gen": gen, "path": path}
                 self.store.record_command(cmd_id, node, "switch", payload, "sent")
                 try:
                     resp = http_post("127.0.0.1", topo.entry.port,
@@ -344,6 +450,14 @@ class Controller:
                                       "error": str(exc), "attempt": attempt})
                     time.sleep(BACKOFF)
                     continue
+                if resp.get("status") == "stale":
+                    # A newer rollback generation has fenced this old writer.
+                    failures[node] = "stale command fenced by newer generation"
+                    self.store.event("switch_fenced",
+                                     {"node": node, "cmd_id": cmd_id,
+                                      "gen": gen,
+                                      "fence": resp.get("fence")})
+                    return
                 if resp.get("version") == version:
                     confirmed[node] = version
                     self.store.update_version(node, version, verified=True)
