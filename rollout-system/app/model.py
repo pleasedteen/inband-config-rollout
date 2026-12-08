@@ -163,6 +163,7 @@ def is_safe_batch(
     topo: Topology,
     current: MappingLike,
     changes: MappingLike,
+    pending: Optional[Sequence[MappingLike]] = None,
 ) -> bool:
     """Check the every-switch-order safety rule.
 
@@ -170,15 +171,30 @@ def is_safe_batch(
     already switched, the entry keeps bidirectional reachability to every
     node.  Enumerating every intermediate subset makes the guarantee explicit
     (batches are small because of the per-batch cap).
+
+    ``pending`` lists switches that were already dispatched but may still
+    arrive late.  Their target version is *already fixed by the command*, so
+    reachability must hold for every combination of them being applied or
+    not, together with every intermediate subset of ``changes``.  A batch that
+    only looks safe while ignoring a slow in-flight switch is rejected.
     """
     members = list(changes)
+    extra: List[MappingLike] = list(pending or ())
     for r in range(0, len(members) + 1):
         for done in _combinations(members, r):
-            state = dict(current)
+            base = dict(current)
             for m in done:
-                state[m] = changes[m]
-            if unreachable_nodes(topo, state):
+                base[m] = changes[m]
+            if unreachable_nodes(topo, base):
                 return False
+            # every subset of the possibly-late switches may already be applied
+            for p in range(0, len(extra) + 1):
+                for late in _combinations(list(range(len(extra))), p):
+                    state = dict(base)
+                    for i in late:
+                        state.update(extra[i])
+                    if unreachable_nodes(topo, state):
+                        return False
     return True
 
 

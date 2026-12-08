@@ -74,6 +74,7 @@ def _bfs(
     batch_cap: int,
     max_depth: Optional[int],
     direction: str,
+    pending: Optional[List[Mapping[str, str]]] = None,
 ) -> Plan:
     start = tuple(start_indices)
     goal = tuple(goal_indices)
@@ -94,6 +95,7 @@ def _bfs(
     frontier = [start]
     depth = 0
     found: Optional[Tuple[int, ...]] = goal if goal == start else None
+    late = list(pending or ())
 
     while frontier and found is None:
         if max_depth is not None and depth >= max_depth:
@@ -121,7 +123,8 @@ def _bfs(
                     current_versions = {
                         n: chains[n][state[j]] for j, n in enumerate(node_order)
                     }
-                    if not is_safe_batch(topo, current_versions, changes):
+                    if not is_safe_batch(topo, current_versions, changes,
+                                         pending=late):
                         continue
                     parents[new_state_t] = (state, changes)
                     if new_state_t == goal:
@@ -157,8 +160,13 @@ def plan_forward(
     current: Mapping[str, str],
     batch_cap: int,
     forward_window: int,
+    pending: Optional[List[Mapping[str, str]]] = None,
 ) -> Plan:
-    """Find a safe forward batch sequence, or reject before any switch."""
+    """Find a safe forward batch sequence, or reject before any switch.
+
+    ``pending`` are in-flight switches that may still land somewhere along the
+    path; every plan step must stay safe no matter which of them arrive.
+    """
     if set(spec) != set(topo.node_names):
         raise PlanRejected("release spec must cover every node exactly once")
     if batch_cap < 1 or forward_window < 1:
@@ -182,7 +190,7 @@ def plan_forward(
     return _bfs(
         topo, node_order, chains, tuple(start_indices), tuple(goal_indices),
         step=+1, batch_cap=batch_cap, max_depth=forward_window,
-        direction="forward",
+        direction="forward", pending=pending,
     )
 
 
@@ -192,6 +200,7 @@ def plan_rollback(
     pre_versions: Mapping[str, str],
     current: Mapping[str, str],
     batch_cap: int,
+    pending: Optional[List[Mapping[str, str]]] = None,
 ) -> Plan:
     """Plan a safe rollback to each node's pre-release version.
 
@@ -226,4 +235,5 @@ def plan_rollback(
     return _bfs(
         topo, node_order, chains, tuple(start_indices), tuple(goal_indices),
         step=+1, batch_cap=batch_cap, max_depth=None, direction="rollback",
+        pending=pending,
     )

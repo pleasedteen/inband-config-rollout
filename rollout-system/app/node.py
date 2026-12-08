@@ -39,16 +39,40 @@ def main() -> int:
         with lock:
             return store.active_version
 
-    def local_switch(cmd_id: str, version: str) -> dict:
+    def local_switch(cmd_id: str, version: str,
+                     meta: dict | None = None) -> dict:
+        meta = meta or {}
+        op = str(meta.get("op", "switch"))
         already = store.applied(cmd_id)
         if already is not None:
             return {"status": "already", "node": args.name,
                     "version": already, "cmd_id": cmd_id}
+        epoch = int(meta.get("epoch", 0))
+        direction = str(meta.get("direction", ""))
+        batch_index = int(meta.get("batch_index", -1))
+        if op == "fence":
+            # a rollback has reached this node: durably refuse every older
+            # forward switch, whether or not the node itself had to move
+            with lock:
+                store.retire(cmd_id, epoch=epoch, batch_index=batch_index)
+            print(f"[{args.name}] fenced forward epoch {epoch} ({cmd_id})",
+                  flush=True)
+            return {"status": "fenced", "node": args.name,
+                    "version": store.active_version, "cmd_id": cmd_id}
         if version not in topo.node(args.name).accepts:
             raise ValueError(f"node {args.name} has no config for {version!r}")
         with lock:
+            if not store.admissible(epoch, direction, batch_index):
+                # a rollback (or a newer batch) already moved this node past the
+                # command's fence: never let a late request change it again
+                print(f"[{args.name}] fenced {cmd_id} (stale {direction}"
+                      f"{batch_index})", flush=True)
+                return {"status": "stale", "node": args.name,
+                        "version": store.active_version, "cmd_id": cmd_id,
+                        "reason": "superseded by a newer batch or rollback"}
             store.begin_switch(version)
-            store.commit_switch(cmd_id, version)
+            store.commit_switch(cmd_id, version, epoch=epoch,
+                                direction=direction, batch_index=batch_index)
         print(f"[{args.name}] switched -> {version} ({cmd_id})", flush=True)
         return {"status": "switched", "node": args.name,
                 "version": version, "cmd_id": cmd_id}

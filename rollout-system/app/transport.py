@@ -101,7 +101,7 @@ class Forwarder:
 
     def __init__(self, topo: Topology, name: str,
                  own_version_provider: Callable[[], str],
-                 local_switch: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+                 local_switch: Optional[Callable[..., Dict[str, Any]]] = None,
                  fault_provider: Optional[Callable[[], Dict[str, Any]]] = None,
                  applied_provider: Optional[Callable[[str], Optional[str]]] = None):
         self.topo = topo
@@ -128,24 +128,28 @@ class Forwarder:
         fault = self.get_fault()
 
         if target == self.name:
-            # Faults are consumed only when a switch command is actually
-            # applied at this node.  Forwarding hops and all read-only
-            # traffic (version/discovery/applied-ledger probes) are immune,
-            # so reconciliation always works while command delivery is sick.
-            if fault.get("delay"):
+            # Faults model a sick *forward release request*: delay, receipt
+            # loss and ack loss apply to forward switch commands only.
+            # Rollback/fence control messages and read-only traffic (version,
+            # discovery, applied-ledger probes) stay deliverable, so recovery
+            # can always reach the nodes and restore their pre-release
+            # versions before the delayed request is allowed through.
+            is_forward = (payload.get("op") == "switch"
+                          and payload.get("direction") == "fw")
+            if is_forward and fault.get("delay"):
                 time.sleep(float(fault["delay"]))
-            if fault.get("drop_next", 0) > 0:
+            if is_forward and fault.get("drop_next", 0) > 0:
                 fault["drop_next"] -= 1
                 raise ConnectionDropped("injected receipt loss")
-            if payload["op"] != "switch":
-                return {"status": "ok", "node": self.name,
-                        "version": self.own_version(), "cmd_id": cmd_id}
-            assert self.local_switch is not None
-            result = self.local_switch(cmd_id, str(payload["version"]))
-            if fault.get("ackloss_next", 0) > 0:
-                fault["ackloss_next"] -= 1
-                raise ConnectionDropped("injected acknowledgement loss")
-            return result
+            if payload["op"] in ("fence", "switch"):
+                assert self.local_switch is not None
+                result = self.local_switch(cmd_id, str(payload["version"]), payload)
+                if is_forward and fault.get("ackloss_next", 0) > 0:
+                    fault["ackloss_next"] -= 1
+                    raise ConnectionDropped("injected acknowledgement loss")
+                return result
+            return {"status": "ok", "node": self.name,
+                    "version": self.own_version(), "cmd_id": cmd_id}
 
         # forward to the next hop, after a live link check
         try:

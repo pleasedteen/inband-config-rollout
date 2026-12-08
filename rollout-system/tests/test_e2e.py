@@ -9,6 +9,9 @@ Scenarios (all exercised against the demo topology on 127.0.0.1):
   5. rollback restores every pre-release version (no window restriction)
   6. exhausted forward window still allows a full rollback
   7. an impossible release is rejected before the first node switches
+  8. a partially applied batch is adopted (not re-issued); counted once
+  9. the controller is killed mid-batch; the restart adopts the same batch
+ 10. a forward request released after the rollback is fenced, even on restart
 """
 from __future__ import annotations
 
@@ -129,6 +132,33 @@ def submit(topology: str = TOPO, cap: int = 2, window: int = 5,
                port=port)
 
 
+def restart_controller(test: "RolloutTests") -> None:
+    """Kill the current controller and start a fresh one on RESTART_PORT."""
+    proc = type(test).controller
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        proc._log_handle.close()
+    except OSError:
+        pass
+    type(test).controller = start_controller(test.data_dir, RESTART_PORT)
+    type(test)._controllers.append(type(test).controller)
+    CURRENT["api_port"] = RESTART_PORT
+    for _ in range(50):
+        try:
+            http_get(RESTART_PORT, "/health")
+            return
+        except RouteError:
+            time.sleep(0.2)
+    raise RuntimeError("restarted controller never became healthy")
+
+
 class RolloutTests(unittest.TestCase):
     data_dir = ""
     _controllers: list = []
@@ -198,11 +228,19 @@ class RolloutTests(unittest.TestCase):
         self.assertEqual(active_versions(self.data_dir),
                          {n: "old" for n in SPEC})
 
+        run_fixture(self.data_dir, "fault", "n1", "--delay", "1.5")
         submit(cap=2, window=5)
-        time.sleep(0.8)  # allow the first batch to start
-        api("/pause")
-        time.sleep(1.5)  # let in-flight messages settle
+        api("/pause")  # request the pause immediately at the batch boundary
+        # let the in-flight first batch settle, then confirm the pause holds
+        time.sleep(2.5)
         paused = api("/progress")
+        # the pause may have landed mid-batch; it must progress to paused (or
+        # already be paused) and then freeze every active version
+        deadline = time.time() + 10
+        while time.time() < deadline and \
+                paused["release"]["status"] != "paused":
+            time.sleep(0.2)
+            paused = api("/progress")
         self.assertEqual(paused["release"]["status"], "paused")
         versions_a = active_versions(self.data_dir)
         time.sleep(1.0)
@@ -257,18 +295,7 @@ class RolloutTests(unittest.TestCase):
         time.sleep(0.5)
         # controller reboot: in-memory worker gone, SQLite survives.  The new
         # process takes a fresh API port so it never collides with leftovers.
-        os.kill(self.controller.pid, signal.SIGTERM)
-        self.controller.wait(timeout=10)
-        self.controller._log_handle.close()
-        self.controller = start_controller(self.data_dir, RESTART_PORT)
-        self._controllers.append(self.controller)
-        CURRENT["api_port"] = RESTART_PORT
-        for _ in range(50):
-            try:
-                http_get(RESTART_PORT, "/health")
-                break
-            except RouteError:
-                time.sleep(0.2)
+        restart_controller(self)
         prog = wait_status(self.data_dir, "completed")
         for node in prog["nodes"].values():
             self.assertTrue(node["verified"])
@@ -296,6 +323,155 @@ class RolloutTests(unittest.TestCase):
         # rollback batches must not consume the forward window
         self.assertEqual(final["release"]["batches_used"], 4)
         print("[5] rollback completed with forward window fully consumed")
+
+    # ------------------------------------------------------------- scenario 7
+    def test_06_partial_batch_takeover(self):
+        """A batch cut off mid-switch is adopted, not re-issued as a new batch.
+
+        n2 drops more switch receipts than a single dispatch round can retry,
+        so the first batch ({n1: mid, n2: mid}) ends only partially applied:
+        n1 switched, n2 did not, and the durable batch row stays in_progress.
+        The next worker cycle must adopt that same batch (same command ids),
+        finish it, and count it exactly once -- it must not start an extra
+        batch or push n2 through a different (uncounted) batch.
+        """
+        api("/rollback")
+        wait_status(self.data_dir, "rolled_back")
+        run_fixture(self.data_dir, "fault", "n2", "--drop", "8")
+        submit(cap=2, window=5)
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            prog = api("/progress")
+            if (prog["release"] or {}).get("batches_used", 0) >= 1:
+                break
+            time.sleep(0.2)
+        wait_status(self.data_dir, "completed", timeout=45)
+        prog = api("/progress")
+        self.assertEqual(prog["release"]["batches_used"], 4)
+        for node in prog["nodes"].values():
+            self.assertTrue(node["verified"])
+        self.assertEqual(active_versions(self.data_dir),
+                         {n: "new" for n in SPEC})
+        import sqlite3
+        conn = sqlite3.connect(os.path.join(self.data_dir, "controller.db"))
+        fw = conn.execute(
+            "SELECT COUNT(*) FROM batches WHERE direction='fw' AND "
+            "epoch=(SELECT epoch FROM release WHERE id=1)").fetchone()[0]
+        adopted = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='batch_adopted'").fetchone()[0]
+        conn.close()
+        self.assertEqual(fw, 4, "takeover must not create extra batches")
+        self.assertGreaterEqual(adopted, 1, "a partial batch must be adopted")
+        print(f"[7] partial batch adopted {adopted} time(s); forward batches=4")
+
+    # ------------------------------------------------------------- scenario 8
+    def test_07_adopt_after_controller_restart_mid_batch(self):
+        """Kill the controller while a batch is mid-flight; the restart adopts.
+
+        Both nodes of the first batch are delayed, so the first durable batch
+        row is still in_progress when the controller is killed.  The restarted
+        controller reads that row from SQLite and finishes the same batch with
+        the same command ids: no extra batch, window still counted once.
+        """
+        api("/rollback")
+        wait_status(self.data_dir, "rolled_back")
+        run_fixture(self.data_dir, "fault", "n1", "--delay", "2.5")
+        run_fixture(self.data_dir, "fault", "n2", "--delay", "2.5")
+        submit(cap=2, window=5)
+        # wait until the first batch row is durable and still in flight
+        db = os.path.join(self.data_dir, "controller.db")
+        import sqlite3
+        deadline = time.time() + 15
+        epoch = None
+        while time.time() < deadline:
+            conn = sqlite3.connect(db)
+            row = conn.execute(
+                "SELECT epoch, status FROM release WHERE id=1").fetchone()
+            ip = conn.execute(
+                "SELECT COUNT(*) FROM batches WHERE state='in_progress'"
+            ).fetchone()[0]
+            conn.close()
+            if row and ip and row[1] == "running":
+                epoch = row[0]
+                break
+            time.sleep(0.1)
+        self.assertIsNotNone(epoch, "first batch never became in_progress")
+        restart_controller(self)
+        prog = wait_status(self.data_dir, "completed")
+        self.assertEqual(prog["release"]["batches_used"], 4)
+        self.assertEqual(active_versions(self.data_dir),
+                         {n: "new" for n in SPEC})
+        conn = sqlite3.connect(db)
+        fw = conn.execute(
+            "SELECT COUNT(*) FROM batches WHERE direction='fw' AND epoch=?",
+            (epoch,)).fetchone()[0]
+        adopted = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE kind='batch_adopted'").fetchone()[0]
+        conn.close()
+        self.assertEqual(fw, 4, "restart must not create extra batches")
+        self.assertGreaterEqual(adopted, 1)
+        print(f"[8] controller restart adopted {adopted} in-flight batch(es); "
+              "window still 4/4")
+
+    # ------------------------------------------------------------- scenario 9
+    def test_08_rollback_forbids_old_forward_after_restart(self):
+        """A forward request released after the rollback cannot move a version.
+
+        n2's (sid, ``mid``) switch is parked inside n2 for five seconds (the
+        forward request is delayed; rollback/fence/read-only traffic is not).
+        While it is parked the rollback completes and fences every node -- n2
+        included, even though the rollback had no reason to move it because n2
+        still ran its pre-release version.  The parked request is then released
+        and must bounce off the fence.  n2 is restarted and the exact same old
+        request (same command id) is replayed; the fence is rebuilt only from
+        n2's durable applied ledger, and it still refuses to change the version.
+        """
+        api("/rollback")
+        wait_status(self.data_dir, "rolled_back")
+        run_fixture(self.data_dir, "fault", "n2", "--delay", "5.0")
+        submit(cap=2, window=5)
+        # n1 switches quickly; grab the durable, still-unconfirmed n2 command
+        db = os.path.join(self.data_dir, "controller.db")
+        import sqlite3
+        payload = late_cmd = None
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if (api("/progress")["release"] or {}).get("batches_used", 0) >= 1:
+                # n2's request is still parked; capture its recorded payload
+                conn = sqlite3.connect(db)
+                row = conn.execute(
+                    "SELECT cmd_id, payload_json FROM commands WHERE node='n2' "
+                    "AND direction='fw' AND status!='done'").fetchone()
+                conn.close()
+                if row:
+                    late_cmd = row[0]
+                    payload = json.loads(row[1])
+                    break
+            time.sleep(0.15)
+        self.assertIsNotNone(payload, "the parked forward request was not recorded")
+        # roll back while that request is still parked; n1 (already mid) comes
+        # back, n2 is fenced though it does not need to move
+        api("/rollback")
+        final = wait_status(self.data_dir, "rolled_back", timeout=45)
+        self.assertEqual(active_versions(self.data_dir),
+                         {n: "old" for n in SPEC})
+        # the parked request is released now: it must bounce off the fence
+        time.sleep(5.5)
+        self.assertEqual(active_versions(self.data_dir),
+                         {n: "old" for n in SPEC},
+                         "released forward request must not move n2")
+        # restart n2, then replay the identical old request: the durable fence
+        # is rebuilt from the applied ledger and must still refuse it
+        run_fixture(self.data_dir, "restart", "n2")
+        time.sleep(1.0)
+        resp = http_post("127.0.0.1", load_topology(TOPO).entry.port,
+                         "/command", payload)
+        self.assertEqual(resp.get("status"), "stale",
+                         f"replayed request should be fenced, got {resp}")
+        self.assertEqual(http_get(load_topology(TOPO).node("n2").port,
+                                  "/version")["version"], "old")
+        print("[9] rollback fenced the released request; replay after n2 "
+              "restart was refused")
 
 
 class RejectionTests(unittest.TestCase):
